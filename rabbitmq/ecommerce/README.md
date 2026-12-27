@@ -17,23 +17,45 @@ go run ./rabbitmq/ecommerce
 
 If RabbitMQ is already running, only the Go command is needed. The default connection is `amqp://guest:guest@localhost:5672/`. Use a disposable broker for this exercise. You can override the connection with `AMQP_URL`.
 
-Open [Order flow](http://127.0.0.1:8080). The server listens only on your Mac. Run one copy at a time. Ctrl+C stops a foreground run and clears the experiment.
+Open [Order flow](http://127.0.0.1:8080). The server listens only on your Mac. Run one durable dashboard per broker. Ctrl+C stops the Go process and resets its counters, but the queues keep unfinished work. Use `go run ./rabbitmq/ecommerce -port 8081` if port 8080 is busy. Set `LAB_PORT=8081` for k6 in that case.
 
 ## First experiment
 
 1. Click **Send 1 order**. Each service processes one copy. The completed order counter increases by one.
 2. Pause **Notification** under the email queue, then click **Send 100 orders**. Payment and Inventory keep up while the email backlog grows.
-3. Open [RabbitMQ queues](http://127.0.0.1:15672/#/queues) and look for `edu.orders.email`. Wait a few seconds for the broker metrics to refresh. With prefetch 4 you should see 96 ready and 4 unacknowledged messages if the queue was empty before the test.
+3. Open [RabbitMQ queues](http://127.0.0.1:15672/#/queues) and look for `edu.durable.orders.email`. Wait a few seconds for the broker metrics to refresh. With prefetch 4 you should see 96 ready and 4 unacknowledged messages if the queue was empty before the test.
 4. Resume Email. Its workers finish pending deliveries. A pause lets any work already in progress finish.
 
 The dashboard shows accepted orders minus unique processed IDs per service. This includes in-flight work, so it can differ from RabbitMQ's ready count.
+
+## What happens if RabbitMQ goes down?
+
+Run this from the repository root with Docker running. It starts and kills a **separate test broker** and removes it afterward. The dashboard and your existing queues stay online.
+
+```sh
+RABBITMQ_RESTART_TEST=1 go test -race -v -count=1 -run '^TestBrokerRestart$' ./rabbitmq/ecommerce
+```
+
+1. Pause all three consumers and publish **12 orders**. The API waits for a broker confirmation before it returns HTTP 202.
+2. Kill the test broker. The dashboard API stays up. A new order gets **503** while offline and can be retried after reconnection.
+3. Restart RabbitMQ with the same disk. The app restores the channels, bindings and consumers. Resume the workers and check for **12 unique orders per service**, or 36 deliveries in total.
+4. Retry the rejected order. The test also removes all bindings, checks that an unroutable order gets 503, then verifies that the bindings are restored.
+
+| Feature | Where to read | What it does |
+| --- | --- | --- |
+| Durable queues and exchange | [rabbit.go](rabbit.go) and [publisher.go](publisher.go) | The named queues and exchange survive broker restarts. |
+| Persistent messages | [publisher.go](publisher.go) | Every order uses `amqp.Persistent`. |
+| Publisher confirms | [publisher.go](publisher.go) | Wait for a positive confirmation. Mandatory publishing also detects when zero queues match. |
+| Automatic reconnection | [reconnect.go](reconnect.go) | Wait 1, 2, 4, then up to 8 seconds between connection attempts. Rebuild all channels and consumers before enabling orders. |
+
+The dashboard counts confirmed publications and completed deliveries separately. The broker can confirm an order before any consumer processes it. Each worker sends its own ACK after processing.
 
 ## Trace an order
 
 ```mermaid
 flowchart TD
     Client[POST /orders] --> API[Order service]
-    API --> F{edu.orders.created · fanout}
+    API --> F{edu.durable.orders.created · fanout}
     F --> P[Payment queue]
     F --> I[Inventory queue]
     F --> E[Email queue]
@@ -45,7 +67,7 @@ flowchart TD
 All three services run in one Go process. Each service has a separate AMQP channel, one consumer and four competing worker goroutines. A fanout exchange sends a copy to each bound queue. The four workers in a queue share that queue's copy.
 
 - [main.go](main.go) validates orders, reserves IDs, and returns HTTP 202 when RabbitMQ confirms the publish. A publisher confirm does not mean all services have finished.
-- [rabbit.go](rabbit.go) declares the exchange and queues, publishes JSON and acknowledges each delivery after the simulated work.
+- [rabbit.go](rabbit.go) declares and binds the three queues, then acknowledges each delivery after the simulated work.
 - [tracker.go](tracker.go) tracks which services have processed each order. Completion requires all three. A second delivery increments the duplicate counter.
 - [index.html](index.html) reads the counters and controls each service.
 
@@ -83,6 +105,8 @@ The script allows up to 10 extra seconds to inspect a backlog. Finishing late fa
 
 ## Limits of this exercise
 
-The ledger lives in memory and grows until restart. Queues are exclusive and temporary. A broker disconnect ends the exercise and pending work can be lost. A failed or timed-out publish keeps the ID reserved because the broker may have received it. There is no durable duplicate protection, retry policy, database or recovery workflow.
+The ledger lives in memory and grows until the Go process restarts. The dashboard tracks only orders registered during that process. A broker restart preserves the dashboard counters while Go stays running. Restarting Go can leave older messages for workers to drain without the original counters. The durable queues use `edu.durable.orders.*` to avoid the original temporary queues. No old messages are migrated.
+
+If a connection drops during publication, the result may be unknown. The API returns 503 and keeps that ID reserved in memory to avoid blindly publishing a duplicate. There is no persistent outbox or automatic replay of HTTP requests. A confirm does not prove every expected binding exists. Consumers can receive a message again after a disconnect. Losing the broker disk can still lose data.
 
 The email consumer reacts to order creation and cannot infer that payment or inventory succeeded. A real purchase confirmation would need a later event after those steps succeed. This exercise measures a single local machine with simulated delays.
