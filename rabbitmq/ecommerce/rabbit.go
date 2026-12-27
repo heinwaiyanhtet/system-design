@@ -3,81 +3,64 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 )
 
-const exchange = "edu.orders.created"
+// A separate namespace keeps the old temporary lab and durable lab independent.
+const prefix = "edu.durable.orders."
+const exchange = prefix + "created"
+const workersPerQueue = 4
 
-// One exclusive queue per service. Each queue receives a copy of every order.
-// Four workers compete for deliveries within a queue.
-func (l *lab) start(conn *amqp.Connection) error {
-	pub, err := conn.Channel()
+func (l *lab) subscribe(s *session, i int) error {
+	service := services[i]
+	ch, err := s.channel()
 	if err != nil {
 		return err
 	}
-	if err := pub.ExchangeDeclare(exchange, "fanout", false, true, false, false, nil); err != nil {
-		return err
-	}
-	if err := pub.Confirm(false); err != nil {
-		return err
-	}
-	l.publish = func(ctx context.Context, o Order) error {
-		body, err := json.Marshal(o)
-		if err != nil {
-			return err
-		}
-		confirm, err := pub.PublishWithDeferredConfirm(exchange, "", false, false, amqp.Publishing{
-			ContentType: "application/json", MessageId: o.ID, Body: body,
-		})
-		if err != nil {
-			return err
-		}
-		ok, err := confirm.WaitContext(ctx)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return errors.New("broker rejected order")
-		}
-		return nil
-	}
 
-	for i, name := range services {
-		ch, err := conn.Channel()
-		if err != nil {
-			return err
-		}
-		q, err := ch.QueueDeclare("edu.orders."+name, false, true, true, false, nil)
-		if err != nil {
-			return err
-		}
-		if err := ch.QueueBind(q.Name, "", exchange, false, nil); err != nil {
-			return err
-		}
-		if err := ch.Qos(4, 0, false); err != nil {
-			return err
-		}
-		stream, err := ch.Consume(q.Name, "", false, false, false, false, nil)
-		if err != nil {
-			return err
-		}
-		for range 4 {
-			go func() {
-				if err := l.consume(i, stream); err != nil {
-					l.fail <- fmt.Errorf("%s: %w", name, err)
-				}
-			}()
-		}
+	// Durable, never auto-delete, and independent of this connection.
+	q, err := ch.QueueDeclare(prefix+service, true, false, false, false, nil)
+	if err != nil {
+		return err
+	}
+	if err := ch.QueueBind(q.Name, "", exchange, false, nil); err != nil {
+		return err
+	}
+	if err := ch.Qos(workersPerQueue, 0, false); err != nil {
+		return err
+	}
+	// One dashboard owns the consumers, but the queues outlive the dashboard.
+	stream, err := ch.Consume(q.Name, "", false, true, false, false, nil)
+	if err != nil {
+		return err
+	}
+	for range workersPerQueue {
+		s.workers.Add(1)
+		go func() {
+			defer s.workers.Done()
+			if err := l.consume(s.ctx, i, stream); err != nil {
+				s.stop(fmt.Errorf("%s: %w", service, err))
+			}
+		}()
 	}
 	return nil
 }
 
-func (l *lab) consume(i int, stream <-chan amqp.Delivery) error {
-	for d := range stream {
+func (l *lab) consume(ctx context.Context, i int, stream <-chan amqp.Delivery) error {
+	for {
+		var d amqp.Delivery
+		var open bool
+		select {
+		case <-ctx.Done():
+			return nil
+		case d, open = <-stream:
+			if !open {
+				return amqp.ErrClosed
+			}
+		}
 		var order Order
 		if err := json.Unmarshal(d.Body, &order); err != nil || order.ID != d.MessageId {
 			if err := d.Reject(false); err != nil {
@@ -89,16 +72,23 @@ func (l *lab) consume(i int, stream <-chan amqp.Delivery) error {
 		gate := l.paused[i]
 		l.mu.Unlock()
 		if gate != nil {
-			<-gate
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-gate:
+			}
 		}
 
-		// Simulated work only. No external payments, stock updates, or email.
+		// Simulate work. On disconnect, leave unfinished deliveries for RabbitMQ.
 		delay := [...]time.Duration{8, 4, 2}
-		time.Sleep(delay[i] * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(delay[i] * time.Millisecond):
+		}
 		if err := d.Ack(false); err != nil {
 			return err
 		}
 		l.record(order.ID, i)
 	}
-	return errors.New("delivery channel closed")
 }

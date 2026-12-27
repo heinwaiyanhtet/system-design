@@ -63,3 +63,27 @@ func TestRunCountsByOrderAndService(t *testing.T) {
 		t.Fatal("second order should now be complete")
 	}
 }
+
+func TestOfflineRetryAndUnknownOutcome(t *testing.T) {
+	l := newLab()
+	api := l.routes()
+	post := func(status int) {
+		t.Helper()
+		body := strings.NewReader(`{"id":"retry","sku":"BOOK","quantity":1}`)
+		w := httptest.NewRecorder()
+		api.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/orders", body))
+		if w.Code != status {
+			t.Fatalf("got %d, want %d: %s", w.Code, status, w.Body.String())
+		}
+	}
+	post(503) // Still connecting.
+	l.publish = func(context.Context, Order) error { return errOffline }
+	post(503) // Lost the connection before submitting.
+	l.publish = func(context.Context, Order) error { return context.DeadlineExceeded }
+	post(503) // Submitted, but the outcome is unknown.
+	l.publish = func(context.Context, Order) error { return nil }
+	post(409) // Do not publish a possible duplicate.
+	if l.totals.Accepted != 0 {
+		t.Fatal("unconfirmed order counted as accepted")
+	}
+}

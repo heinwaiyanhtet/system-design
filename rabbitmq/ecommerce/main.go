@@ -5,15 +5,16 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
+	"flag"
+	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"regexp"
 	"strconv"
 	"time"
-
-	amqp "github.com/rabbitmq/amqp091-go"
 )
 
 //go:embed index.html
@@ -22,12 +23,11 @@ var dashboard []byte
 type lab struct {
 	tracker
 	paused  [len(services)]chan struct{}
-	publish func(context.Context, Order) error
-	fail    chan error
+	publish publishFunc
 }
 
 func newLab() *lab {
-	return &lab{tracker: tracker{orders: make(map[string]*receipt)}, fail: make(chan error, 16)}
+	return &lab{tracker: tracker{orders: make(map[string]*receipt)}}
 }
 
 func main() {
@@ -36,25 +36,27 @@ func main() {
 	}
 }
 
+var errOffline = errors.New("RabbitMQ is reconnecting. Retry when ready")
+
 func run() error {
+	port := flag.Int("port", 8080, "local dashboard port")
+	flag.Parse()
 	url := os.Getenv("AMQP_URL")
 	if url == "" {
 		url = "amqp://guest:guest@localhost:5672/"
 	}
-	conn, err := amqp.Dial(url)
+	l := newLab()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := fmt.Sprintf("127.0.0.1:%d", *port)
+	server := &http.Server{Addr: addr, Handler: l.routes(), ReadHeaderTimeout: 5 * time.Second}
+	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
-	l := newLab()
-	if err := l.start(conn); err != nil {
-		return err
-	}
-	server := &http.Server{Addr: "127.0.0.1:8080", Handler: l.routes(), ReadHeaderTimeout: 5 * time.Second}
-	defer server.Close()
-	log.Print("Order lab at http://127.0.0.1:8080  |  Ctrl+C to stop")
-	go func() { l.fail <- server.ListenAndServe() }()
-	return <-l.fail
+	log.Printf("Order lab at http://%s  |  Ctrl+C to stop", listener.Addr())
+	go l.reconnect(ctx, url)
+	return server.Serve(listener)
 }
 
 func respond(w http.ResponseWriter, status int, value any) {
@@ -74,8 +76,9 @@ func (l *lab) routes() http.Handler {
 		l.mu.Lock()
 		stats := struct {
 			totals
-			Paused [len(services)]bool
-		}{totals: l.totals}
+			Paused    [len(services)]bool
+			Connected bool
+		}{totals: l.totals, Connected: l.publish != nil}
 		for i, gate := range l.paused {
 			stats.Paused[i] = gate != nil
 		}
@@ -105,13 +108,29 @@ func (l *lab) create(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "expected id, sku and positive integer quantity", 400)
 		return
 	}
+	l.mu.Lock()
+	publish := l.publish
+	l.mu.Unlock()
+	if publish == nil {
+		http.Error(w, errOffline.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	if !l.begin(o.ID) {
 		http.Error(w, "order ID already submitted", 409)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	// A closed browser tab must not interrupt an in-flight publisher confirm.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
 	defer cancel()
-	if err := l.publish(ctx, o); err != nil {
+	if err := publish(ctx, o); err != nil {
+		if errors.Is(err, errOffline) {
+			// No publish was attempted. It is safe to retry this ID.
+			l.mu.Lock()
+			delete(l.orders, o.ID)
+			l.mu.Unlock()
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
 		// An unconfirmed publish may still have reached RabbitMQ. Keep the ID reserved.
 		log.Printf("order %s: %v", o.ID, err)
 		http.Error(w, "publish unconfirmed", 503)
