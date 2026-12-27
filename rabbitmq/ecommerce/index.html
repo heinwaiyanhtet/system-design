@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Order flow · RabbitMQ lab</title>
+<style>
+*{box-sizing:border-box}
+:root{font:15px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#192637;background:#f6f7fa;--line:#dce1e9;--orange:#ee600f;--muted:#58677a}
+body{margin:0}
+main,header{width:min(100% - 36px,1040px);margin:auto}
+header,.row,button,.brand,.status{display:flex;align-items:center;gap:10px}
+header,.row{justify-content:space-between}
+header{height:66px;border-bottom:1px solid var(--line);font-weight:650}
+.brand svg{color:var(--orange)}
+.status{font-size:13px;color:var(--muted);font-weight:500}
+.status:before{content:"";width:8px;height:8px;border-radius:50%;background:#0e937b}
+.offline:before{background:#d64435}
+h1{font-size:clamp(30px,4vw,42px);letter-spacing:-1.6px;margin:0 0 7px}
+p{margin:0;color:var(--muted);line-height:1.6}
+.intro{margin:30px 0 22px;flex-wrap:wrap;gap:20px}
+button{border-radius:9px;padding:12px 16px;background:white;color:inherit;cursor:pointer;border:1px solid #cbd2dd;font-size:14px;font-family:inherit;font-weight:600;justify-content:center}
+button:hover{background:#edf1f6}
+button:disabled{opacity:.55;cursor:wait}
+.primary{background:#1c2a3d;color:white;border-color:#1c2a3d}
+.primary:hover{background:#34475e}
+.metrics,.branches{display:grid;gap:18px;grid-template-columns:repeat(3,minmax(0,1fr))}
+.metrics{grid-template-columns:repeat(4,1fr);gap:0;padding:18px 0;background:white;border:1px solid var(--line);border-radius:14px}
+.metrics>div{padding:0 22px;border-right:1px solid var(--line)}
+.metrics>div:last-child{border:0}
+small{display:block;color:var(--muted);font-size:13px;font-weight:500}
+strong{font-variant-numeric:tabular-nums;font-size:30px;letter-spacing:-1px;display:block;margin-top:4px}
+.flow{text-align:center;margin:24px 0 20px}
+.source,.exchange{width:max-content;margin:auto;display:flex;align-items:center;gap:14px}
+code,.tag{font:12px ui-monospace,SFMono-Regular,Menlo,monospace}
+.source code{color:#52667e}
+.stem{width:1px;height:24px;background:#a8b4c5;margin:auto;position:relative}
+.stem:after,.lane:before{content:"";position:absolute;top:100%;left:50%;border:5px solid transparent;border-top-color:#9aa9bd;transform:translate(-50%,-6px)}
+.exchange{padding:15px 24px;color:#993f0c;background:#fff2e7;border:1px solid #f5ad7b;border-radius:12px}
+.exchange .tag{padding:4px 8px;border-radius:5px;color:#973b06;background:#ffe0c5}
+.wire{height:24px;border-left:1px solid var(--orange);width:0;margin:auto}
+.branches{position:relative}
+.branches:before{position:absolute;content:"";left:calc(16.6667% - 6px);right:calc(16.6667% - 6px);top:0;border-top:1px solid var(--orange)}
+.lane{position:relative;padding-top:26px;background:linear-gradient(var(--orange),var(--orange)) center top/1px 26px no-repeat}
+.lane:before{top:26px;border-top-color:var(--orange)}
+.queue{border:1px solid #e5c6ac;border-radius:10px;padding:12px 16px;background:#fffbf6}
+.queue b{font-size:13px;color:#8e420c;font-variant-numeric:tabular-nums}
+.card{background:white;border:1px solid var(--line);border-radius:13px;text-align:left;padding:18px;box-shadow:0 3px 6px #1d324005}
+.card h2{font-size:17px;margin:0;letter-spacing:-.3px}
+.card button{font-size:12px;padding:7px 11px}
+.card small{margin-top:14px}
+.paused .card{border-color:var(--orange)}
+.paused button{background:#fff2e7;color:#933800;border-color:#ffbc8e}
+.tip{padding:16px 20px;border-radius:12px;background:#e9eef6;line-height:1.6;color:#384b64;font-size:14px}
+footer{color:var(--muted);font-size:12px;margin:18px 0 24px;overflow-wrap:anywhere}
+#error{color:#ad3400}
+@media(max-width:740px){
+.metrics{grid-template-columns:1fr 1fr;row-gap:16px}.metrics>div:nth-child(2){border:0}
+.branches{grid-template-columns:1fr;gap:8px}.branches:before{display:none}
+.lane{padding-top:16px}.lane:before{top:16px}.wire{height:6px}
+.card,.queue{padding:12px 16px}.card strong{display:inline;font-size:22px}.card small{display:inline-block;margin-right:10px}.exchange{gap:8px;padding:14px}
+.stem{height:18px}.intro{margin:22px 0}.brand{font-size:14px}
+}
+</style>
+<header><div class="brand"><svg width="26" height="26" viewBox="0 0 26 26" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="9" y="2" width="8" height="7" rx="2"/><path d="M13 9v10M4 19v-5h18v5"/><path stroke-width="5" d="M1 22h6m3 0h6m3 0h6"/></svg>RabbitMQ lab</div><div id="status" class="status offline">Connecting</div></header>
+<main>
+<div class="intro row"><div><h1>Order flow</h1><p>One order creates a message for each of three services.</p></div>
+<div class="row"><button data-count="1">Send 1 order</button><button data-count="100" class="primary">Send 100 orders</button></div></div>
+<p role="alert" id="error"></p>
+<div class="metrics">
+<div><small>Orders accepted</small><strong id="accepted">–</strong></div>
+<div><small>All services done</small><strong id="complete">–</strong></div>
+<div><small>Deliveries pending</small><strong id="pending">–</strong></div>
+<div><small>Duplicate deliveries</small><strong id="duplicates">–</strong></div>
+</div>
+<section class="flow">
+<div class="source"><code>POST /orders</code> → <b>Order service</b></div>
+<div class="stem"></div>
+<div class="exchange"><b>RabbitMQ exchange</b><span class="tag">fanout</span></div>
+<div class="wire"></div>
+<div class="branches" id="branches"></div>
+</section>
+<div class="tip"><b>Try a slow consumer.</b> Pause Email, then send 100 orders. Payment and Inventory keep processing. Resume Email to watch it catch up.</div>
+<footer class="row"><span>Local simulation · Counts reset on restart</span><span id="last"></span></footer>
+</main>
+<script>
+const el = id => document.getElementById(id);
+const fmt = n => n.toLocaleString('en-US');
+const services = ['Payment', 'Inventory', 'Email'];
+el('branches').innerHTML = services.map((name,i) => `
+  <div class="lane" id="lane${i}">
+    <div class="row queue"><code>${name.toLowerCase()} queue</code><b id="q${i}">–</b></div>
+    <div class="stem"></div>
+    <div class="card">
+      <div class="row"><h2>${name === 'Email' ? 'Notification' : name}</h2><button id="toggle${i}">Pause</button></div>
+      <small id="label${i}">Orders processed</small><strong id="n${i}">–</strong>
+    </div>
+  </div>`).join('');
+
+async function request(path, options) {
+  const response = await fetch(path, options);
+  if (!response.ok) throw new Error(await response.text());
+  return response;
+}
+let latest = 0;
+async function refresh() {
+  const tick = ++latest;
+  try {
+    const s = await (await request('/stats')).json();
+    if (tick !== latest) return;
+    el('status').className = 'status';
+    el('status').textContent = 'Live · localhost';
+    el('accepted').textContent = fmt(s.Accepted);
+    el('complete').textContent = fmt(s.Complete);
+    el('duplicates').textContent = fmt(s.Duplicates);
+    el('last').textContent = s.LastID ? 'Latest order · ' + s.LastID : '';
+    let pending = 0;
+    services.forEach((name,i) => {
+      const paused = s.Paused[i];
+      const waiting = Math.max(0, s.Accepted - s.Processed[i]);
+      pending += waiting;
+      el('lane'+i).classList.toggle('paused', paused);
+      el('n'+i).textContent = fmt(s.Processed[i]);
+      el('q'+i).textContent = fmt(waiting) + ' pending';
+      el('label'+i).textContent = paused ? 'Orders processed · Paused' : 'Orders processed';
+      const btn = el('toggle'+i);
+      btn.textContent = paused ? 'Resume' : 'Pause';
+      btn.setAttribute('aria-label', btn.textContent + ' ' + name);
+      btn.onclick = () => action(btn, () => request('/services/' + name.toLowerCase() +
+        (paused ? '/resume' : '/pause'), {method: 'PUT'}));
+    });
+    el('pending').textContent = fmt(pending);
+  } catch {
+    el('status').className = 'status offline';
+    el('status').textContent = 'Disconnected';
+  }
+}
+async function action(btn, work) {
+  btn.disabled = true;
+  el('error').textContent = '';
+  try { await work(); }
+  catch (e) { el('error').textContent = e.message; }
+  finally { await refresh(); btn.disabled = false; }
+}
+document.querySelectorAll('[data-count]').forEach(btn => {
+  btn.onclick = () => action(btn, async () => {
+    const prefix = 'web-' + crypto.randomUUID().slice(0, 12);
+    for (let i=1; i<=Number(btn.dataset.count); i++) {
+      await request('/orders', {method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({id:prefix+'-'+i,sku:'BOOK-01',quantity:1})});
+    }
+  });
+});
+refresh();
+setInterval(refresh, 400);
+</script>
+</html>
