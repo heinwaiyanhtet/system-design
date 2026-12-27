@@ -67,7 +67,7 @@ footer{color:var(--muted);font-size:12px;margin:18px 0 24px;overflow-wrap:anywhe
 <div class="row"><button data-count="1">Send 1 order</button><button data-count="100" class="primary">Send 100 orders</button></div></div>
 <p role="alert" id="error"></p>
 <div class="metrics">
-<div><small>Orders accepted</small><strong id="accepted">–</strong></div>
+<div><small>Orders confirmed</small><strong id="accepted">–</strong></div>
 <div><small>All services done</small><strong id="complete">–</strong></div>
 <div><small>Deliveries pending</small><strong id="pending">–</strong></div>
 <div><small>Duplicate deliveries</small><strong id="duplicates">–</strong></div>
@@ -80,7 +80,7 @@ footer{color:var(--muted);font-size:12px;margin:18px 0 24px;overflow-wrap:anywhe
 <div class="branches" id="branches"></div>
 </section>
 <div class="tip"><b>Try a slow consumer.</b> Pause Email, then send 100 orders. Payment and Inventory keep processing. Resume Email to watch it catch up.</div>
-<footer class="row"><span>Local simulation · Counts reset on restart</span><span id="last"></span></footer>
+<footer class="row"><span>Local simulation · Counts reset when Go restarts</span><span id="last"></span></footer>
 </main>
 <script>
 const el = id => document.getElementById(id);
@@ -101,14 +101,21 @@ async function request(path, options) {
   if (!response.ok) throw new Error(await response.text());
   return response;
 }
+function brokerState(connected, label) {
+  el('status').className = connected ? 'status' : 'status offline';
+  el('status').textContent = label;
+  for (const btn of document.querySelectorAll('[data-count]')) {
+    btn.disabled = !connected || btn.dataset.busy === 'true';
+  }
+}
+brokerState(false, 'Connecting');
 let latest = 0;
 async function refresh() {
   const tick = ++latest;
   try {
     const s = await (await request('/stats')).json();
     if (tick !== latest) return;
-    el('status').className = 'status';
-    el('status').textContent = 'Live · localhost';
+    brokerState(s.Connected, s.Connected ? 'RabbitMQ connected' : 'Reconnecting to RabbitMQ…');
     el('accepted').textContent = fmt(s.Accepted);
     el('complete').textContent = fmt(s.Complete);
     el('duplicates').textContent = fmt(s.Duplicates);
@@ -130,16 +137,20 @@ async function refresh() {
     });
     el('pending').textContent = fmt(pending);
   } catch {
-    el('status').className = 'status offline';
-    el('status').textContent = 'Disconnected';
+    if (tick === latest) brokerState(false, 'API disconnected');
   }
 }
 async function action(btn, work) {
+  btn.dataset.busy = 'true';
   btn.disabled = true;
   el('error').textContent = '';
   try { await work(); }
   catch (e) { el('error').textContent = e.message; }
-  finally { await refresh(); btn.disabled = false; }
+  finally {
+    delete btn.dataset.busy;
+    if (!btn.dataset.count) btn.disabled = false;
+    await refresh();
+  }
 }
 document.querySelectorAll('[data-count]').forEach(btn => {
   btn.onclick = () => action(btn, async () => {

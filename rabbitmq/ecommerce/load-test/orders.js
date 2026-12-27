@@ -3,7 +3,7 @@ import { check, sleep } from 'k6';
 import { Rate } from 'k6/metrics';
 import exec from 'k6/execution';
 
-const base = 'http://127.0.0.1:8080';
+const base = 'http://127.0.0.1:' + (__ENV.LAB_PORT || '8080');
 const batches = Number(__ENV.BATCHES || 1000);
 if (!Number.isInteger(batches) || batches < 1 || batches > 5000) {
   throw new Error('BATCHES must be an integer between 1 and 5000');
@@ -29,6 +29,7 @@ export const options = {
 
 export function setup() {
   const stats = http.get(base + '/stats').json();
+  if (stats.Connected === false) throw new Error('Wait for RabbitMQ to reconnect');
   if (stats.Paused.some(Boolean)) throw new Error('Resume all three services first');
   const prefix = 'k6-' + Date.now();
   console.log('Test ID ' + prefix);
