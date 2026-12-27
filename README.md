@@ -22,6 +22,14 @@ Open two terminals in the repository root. Run the consumer first and wait for i
 
 The examples share connection setup in [broker.go](rabbitmq/internal/broker/broker.go). Each command keeps its queue or exchange setup in its own `main.go`.
 
+## What if a message always fails?
+
+[Try delayed retries and a dead-letter queue](rabbitmq/dead-letter/README.md) in one terminal. Watch an order fail four times, then inspect it in RabbitMQ.
+
+```sh
+go run ./rabbitmq/dead-letter
+```
+
 ## E-commerce order lab
 
 Start with [one order](rabbitmq/ecommerce/diagram/README.md). The numbered files follow the diagram from client to queues to services.
