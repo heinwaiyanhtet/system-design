@@ -7,37 +7,22 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 )
 
-const order = "ORD-001"
-
-func publishOnce(ch *amqp.Channel) (string, error) {
-	// A private name for each run. The queue survives a worker disconnect.
+func newQueue(ch *amqp.Channel) (string, error) {
+	// A separate queue per run that survives a worker disconnect.
 	q, err := ch.QueueDeclare("", true, false, false, false, amqp.Table{
 		"x-expires": int32(120000), // Clean up after two idle minutes if interrupted.
-	})
-	if err != nil {
-		return "", err
-	}
-	err = ch.Publish("", q.Name, true, false, amqp.Publishing{
-		MessageId: order,
-		Body:      []byte(order),
 	})
 	return q.Name, err
 }
 
-func receive(ch *amqp.Channel, queue string) (amqp.Delivery, error) {
-	const autoAck = false
-	messages, err := ch.Consume(queue, "", autoAck, false, false, false, nil)
-	if err != nil {
-		return amqp.Delivery{}, err
-	}
-	msg, ok := <-messages
-	if !ok || msg.MessageId != order || string(msg.Body) != order {
-		return amqp.Delivery{}, fmt.Errorf("expected %s", order)
-	}
-	return msg, nil
+func publishOnce(ch *amqp.Channel, order string, queue string) error {
+	return ch.Publish("", queue, true, false, amqp.Publishing{
+		MessageId: order,
+		Body:      []byte(order),
+	})
 }
 
-// Only observe the queue here. RabbitMQ performs the requeue automatically.
+// Observe the queue. RabbitMQ handles requeueing after the worker disconnects.
 func checkQueue(ch *amqp.Channel, queue string, expected int) error {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
@@ -46,7 +31,7 @@ func checkQueue(ch *amqp.Channel, queue string, expected int) error {
 			return err
 		}
 		if q.Messages == expected && q.Consumers == 0 {
-			fmt.Printf("   RabbitMQ    | Ready = %d, active consumers = 0\n", q.Messages)
+			fmt.Printf("  RabbitMQ   | Ready = %d\n", q.Messages)
 			return nil
 		}
 		if time.Now().After(deadline) {

@@ -1,13 +1,25 @@
-# What happens when a consumer crashes before ACK?
+# Random crashes before ACK
 
 Run from the repository root with RabbitMQ running.
 
 ```sh
-go run ./rabbitmq/consumer-crash
+go run ./rabbitmq/consumer-crash -orders 5 -fail 40
 ```
 
-1. [The queue](01_queue.go) receives one order. Manual acknowledgements are enabled.
-2. [Consumer A](02_consumer_a.go) receives the order and exits before acknowledging it. RabbitMQ detects the lost connection and requeues the order.
-3. [Consumer B](03_consumer_b.go) gets the same order with `Redelivered=true`, finishes processing and sends an ACK.
+Both consumers roll a number from 1 to 100 on every delivery. With `-fail 40`, rolls 1–40 crash the worker before ACK. Rolls 41–100 send `Ack(false)` for the current delivery. Each roll is independent, so the results vary.
 
-[The runner](main.go) waits to start B until it observes the order back in the queue. It checks for an empty queue after B exits and removes the temporary queue. The two workers use separate processes and connections.
+1. [Queue](01_queue.go) publishes each order once.
+2. [Consumer](02_consumer.go) processes a delivery with manual acknowledgements.
+3. [Retry](03_retry.go) waits for RabbitMQ to return an unacknowledged message to the queue. It then starts a fresh process for the next attempt. The demo alternates labels A and B. RabbitMQ supplies the `redelivered` flag.
+
+Try these two extremes.
+
+```sh
+# All orders should succeed on the first attempt.
+go run ./rabbitmq/consumer-crash -orders 3 -fail 0
+
+# All attempts should crash. Expect a nonzero exit after three attempts.
+go run ./rabbitmq/consumer-crash -orders 1 -fail 100 -attempts 3
+```
+
+The default limit is eight attempts per order, including the first delivery. If the limit is reached, the demo stops and deletes its temporary queue, including the unfinished message. Each new run starts fresh.
